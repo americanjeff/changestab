@@ -175,7 +175,10 @@ ok(st.ok, "status ok: " + JSON.stringify(st).slice(0, 300));
   eq(st.commits[0].id, sha.slice(0, 12), "commit id is 12-hex");
   eq(st.commits[0].description, "base commit", "commit subject");
   eq(st.commits[0].author, "test@example.com", "author email from the fixture config");
-  ok(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(st.commits[0].date), "author date is strict ISO: " + st.commits[0].date);
+  // Strict ISO 8601 in EITHER registry form: an explicit offset, or `Z` —
+  // git renders a UTC date as `Z` on some platforms (observed on the publish
+  // runner, ubuntu-latest under TZ=UTC). The client parses both (new Date).
+  ok(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/.test(st.commits[0].date), "author date is strict ISO: " + st.commits[0].date);
   eq(st.commits[0].bookmarks, [branch], "branch tip maps onto its commit row: " + JSON.stringify(st.commits[0].bookmarks));
   eq(st.commits[0].tags, [], "git rows carry no tags (v1)");
   ok(st.commits[0].empty === false && st.commits[0].conflict === false, "numstat non-empty, conflict always false");

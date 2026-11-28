@@ -1,0 +1,34 @@
+# Publish: a pushed v* tag is the publish trigger (npm trusted publishing,
+# OIDC — no token to rotate). The npm-side trust record pins THIS FILENAME:
+# renaming or moving the file invalidates the record.
+name: Publish
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  id-token: write  # required for OIDC (npm trusted publishing)
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false  # never use caching in release builds
+      - name: Check tag matches package version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::tag v$tag does not match package.json version $version"
+            exit 1
+          fi
+      - run: npm install --no-audit --no-fund
+      - run: npm test  # the build runs inside the test script
+      - run: npm publish
