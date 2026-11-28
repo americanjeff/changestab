@@ -17,6 +17,7 @@
 import * as React from "react";
 import { css } from "./files-css.generated.js";
 import { iconSvg } from "./icon-svg.generated.js";
+import { openWatch } from "../open-watch.js";
 
 // The optional ui-primitives package loads at RUNTIME via the injected CJS
 // `require`, inside a try/catch. The package can be ABSENT from the web
@@ -463,7 +464,7 @@ type DirEntry = { name: string; path: string; isDirectory: boolean; size?: numbe
 /** The tick's per-dir slot: a fresh listing, or the dir-level failure the
     list endpoint would have reported (parallel to the request's `dirs`). */
 type TickListing = (Listing & { vcs?: VcsInfo }) | { error: string; relPath: string };
-type TickResponse = { openFile: "same" | "changed"; list: "same" | { listings: TickListing[] } };
+type TickResponse = { openFile: "same" | "changed"; openMtime?: number | null; list: "same" | { listings: TickListing[] } };
 type DiffBinarySide = { kind: string; size?: number; type?: string; label?: string; data?: string };
 type DiffBinary = { new: DiffBinarySide | null; old: DiffBinarySide | null };
 
@@ -544,16 +545,65 @@ function gapAfter(prev: DiffHunk | null, next: DiffHunk | null): Gap | null {
   return oldRange || newRange ? { old: oldRange, new: newRange } : null;
 }
 
-// One change block's del run + add run, paired. Lines whose content is the
-// same up to whitespace pair FIRST — a del takes the earliest still-free
-// match AFTER the previous match (greedy in order, so pairs never cross): a
-// line that moved inside the block keeps its pairing instead of smearing
-// into its neighbor. Whitespace-normalized identity, not byte identity: a
-// re-alignment (the struct's `=` column moves with the longest field) is
-// the SAME logical line, and byte equality would never match it. The
-// leftovers then pair positionally (the old rule), so a similar-but-changed
-// pair still gets its intra-line spans. The map holds each row's partner in
-// both directions; unpaired rows stay out.
+// Word-token similarity for matchRun's second pass: the LCS over the
+// non-whitespace tokens (intraTokenize's stream, whitespace runs dropped —
+// the same tokens intraLineDiff aligns) as a fraction of the SHORTER line's
+// tokens. The token multiset intersection bounds the LCS and costs
+// O(n + m), so it runs first as a prefilter — most candidates (an inserted
+// neighbor line sharing nothing with the del) die there without the
+// quadratic table. Returns the score and the DP cells spent (0 for a
+// prefilter rejection or an oversized pair), so the caller can budget the
+// quadratic work across the block.
+function tokenSimilarity(oldText: string, newText: string): { score: number; cells: number } {
+  const a = intraTokenize(oldText).filter((t) => !/^\s+$/.test(t.text));
+  const b = intraTokenize(newText).filter((t) => !/^\s+$/.test(t.text));
+  const n = a.length, m = b.length;
+  if (n === 0 || m === 0) return { score: 0, cells: 0 };
+  const bag = new Map<string, number>();
+  for (const t of a) bag.set(t.text, (bag.get(t.text) ?? 0) + 1);
+  let shared = 0;
+  for (const t of b) { const left = bag.get(t.text) ?? 0; if (left > 0) { bag.set(t.text, left - 1); shared++; } }
+  // LCS ≤ the multiset intersection: below the gate here, below it in the
+  // table too — no pair, no table.
+  if (shared * 2 < Math.min(n, m)) return { score: 0, cells: 0 };
+  if (n * m > INTRA_SIM_CELLS) return { score: shared / Math.min(n, m), cells: 0 };
+  const w = m + 1;
+  const tab: number[][] = new Array(n + 1);
+  for (let i = 0; i <= n; i++) tab[i] = new Array<number>(w).fill(0);
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      tab[i]![j] = a[i]!.text === b[j]!.text ? tab[i + 1]![j + 1]! + 1 : Math.max(tab[i + 1]![j]!, tab[i]![j + 1]!);
+  return { score: tab[0]![0]! / Math.min(n, m), cells: n * m };
+}
+
+// One change block's del run + add run, paired. Three order-preserving
+// passes (within each pass, a del only matches at or after that pass's
+// previous match, so a pass's pairs never cross; across passes the
+// identity/similarity pairings win by content, so a cross-pass pair swap
+// still pairs the right copies):
+//   1. ws-normalized identity — a line pairs its own copy, so a line that
+//      moved or was re-aligned inside the block keeps its pairing instead
+//      of smearing into its neighbor. Whitespace-normalized, not byte
+//      identity: a re-alignment (the struct's `=` column moves with the
+//      longest field) is the SAME logical line, and byte equality would
+//      never match it.
+//   2. similarity — a leftover del pairs the leftover add it shares the
+//      most word tokens with, when that is at least half the shorter
+//      line's tokens (INTRA_MIN_SHARED_FRACTION — the same measure
+//      intraLineDiff's legibility gate uses, so every pair this pass makes
+//      also qualifies for intra-line spans). This is the
+//      insert-beside-a-change case: git's xdiff emits
+//      `-changed +inserted +changed'` — both that and
+//      `+inserted`-then-`-changed → +changed'` are minimal edit scripts —
+//      and the positional fallback pairs the del with the INSERTED line (a
+//      false whole-line change) while the nearly identical `changed'`
+//      reads as a second insertion (BUG-017's package.json diff).
+//   3. positional — the old rule for whatever is left, so a wholly
+//      rewritten line still gets its mod row.
+// The map holds each row's partner in both directions; unpaired rows stay
+// out.
+const INTRA_SIM_CELLS = 100000; // per-pair DP cap, intraLineDiff's own bound
+const MATCH_SIM_CELLS = 4000000; // total DP-cell budget across the block
 function matchRun(dels: DiffRow[], adds: DiffRow[]): Map<DiffRow, DiffRow> {
   const partner = new Map<DiffRow, DiffRow>();
   // The match scan is O(n·m); a block beyond this bound is pathological and
@@ -571,6 +621,31 @@ function matchRun(dels: DiffRow[], adds: DiffRow[]): Map<DiffRow, DiffRow> {
           lo = ai + 1;
           break;
         }
+      }
+    }
+    // Pass 2 over the leftovers. Best candidate wins (not the first one
+    // past the gate: with several plausible adds the strongest match is the
+    // one both rows' readers mean), ties break earliest, and the lo pointer
+    // keeps pairs from crossing.
+    const dlS: DiffRow[] = [], alS: DiffRow[] = [];
+    for (const d of dels) if (!partner.has(d)) dlS.push(d);
+    for (const a of adds) if (!partner.has(a)) alS.push(a);
+    let cells = 0;
+    lo = 0;
+    const taken = alS.map(() => false);
+    for (let di = 0; di < dlS.length && cells <= MATCH_SIM_CELLS; di++) {
+      let best = -1, bestScore = 0;
+      for (let ai = lo; ai < alS.length; ai++) {
+        if (taken[ai]) continue;
+        const sim = tokenSimilarity(dlS[di]!.text, alS[ai]!.text);
+        cells += sim.cells;
+        if (sim.score > bestScore) { bestScore = sim.score; best = ai; }
+      }
+      if (best >= 0 && bestScore >= INTRA_MIN_SHARED_FRACTION) {
+        partner.set(dlS[di]!, alS[best]!);
+        partner.set(alS[best]!, dlS[di]!);
+        taken[best] = true;
+        lo = best + 1;
       }
     }
   }
@@ -925,9 +1000,9 @@ function gapCellsU(gap: Gap, key: number): React.ReactElement[] {
 }
 // The mod pairing for the unified (narrow) view: which del row pairs with
 // which add row — the same run matching displayRows uses (identical-text
-// pairs first, then positional for the leftovers). Raw row order is kept
-// (del run before add run); the pairing only supplies the opposite line for
-// the intra-line spans.
+// pairs first, then the token-similarity pass, then positional for the
+// leftovers). Raw row order is kept (del run before add run); the pairing
+// only supplies the opposite line for the intra-line spans.
 function unifiedPairs(hunk: DiffHunk): Map<DiffRow, { other: DiffRow; side: "old" | "new" }> {
   const map = new Map<DiffRow, { other: DiffRow; side: "old" | "new" }>();
   let i = 0;
@@ -1331,6 +1406,11 @@ interface PreviewPaneProps {
   navCollapsed: boolean;
   onToggleNav: () => void;
   navId: string;
+  /** Bumped by the tick when the open file's disk content moved (the
+     open-file mtime gate): re-runs the diff fetch. The fetch's own
+     unchanged-patch guard keeps a bump invisible when the bytes did not
+     actually change the patch. */
+  refreshKey?: number;
 }
 
 // The preview pane: the selected changed file's DIFF at props.base
@@ -1408,7 +1488,7 @@ function PreviewPane(props: PreviewPaneProps) {
     });
     return () => { c.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.relPath, props.status, props.base, diffable, ignoreWs]);
+  }, [props.relPath, props.status, props.base, diffable, ignoreWs, props.refreshKey]);
 
   // ---- Section ref: a click or selection in the diff → the short ref the
   // user appends to the chat prompt (or copies). ONE ref, determined by the
@@ -2162,16 +2242,31 @@ function FilesView(props: FilesViewProps) {
   tickReadyRef.current = worktreeListing !== null;
   const tickSeqRef = React.useRef(0);
   const tickCountRef = React.useRef(0);
+  // The OPEN DIFF pane's watch (worktree mode only — a snapshot's patch is
+  // history-stable): the selected file's path plus the disk mtime the client
+  // holds, declared to every tick. The state machine (src/open-watch.ts) is
+  // the tested half; this is its wiring.
+  const selFileRef = React.useRef<string | null>(null);
+  selFileRef.current = snapshotMode ? null : selectedFile;
+  const openWatchRef = React.useRef<ReturnType<typeof openWatch> | null>(null);
+  if (openWatchRef.current === null) openWatchRef.current = openWatch();
+  // Bumped when the tick reports the open file's disk content moved: the
+  // PreviewPane re-fetches its diff (invisible when the patch is unchanged —
+  // the lastPatch guard). The fresh-listing path covers the rest.
+  const [openBump, setOpenBump] = React.useState(0);
   React.useEffect(() => {
     if (sessionGone) return;
+    const ow = openWatchRef.current!;
     const DEEP_EVERY = 3; // 5 s × 3 = 15 s for tree-membership to be seen
     const iv = setInterval(() => {
       const seq = ++tickSeqRef.current;
       if (!tickReadyRef.current) return;
       const c = new AbortController();
       const deep = ++tickCountRef.current % DEEP_EVERY === 0;
-      props.tick([ROOT_PATH], null, null, deep, false, c.signal).then((v) => {
+      const open = ow.watch(selFileRef.current);
+      props.tick([ROOT_PATH], open.path, open.mtime, deep, false, c.signal).then((v) => {
         if (seq !== tickSeqRef.current || c.signal.aborted) return;
+        if (ow.observe(open.path, v.openFile, v.openMtime)) setOpenBump((n) => n + 1);
         if (!v || v.list === "same") return;
         const l = v.list.listings[0];
         if (!l || typeof l !== "object" || "error" in l) return; // keep the last good listing
@@ -2730,6 +2825,7 @@ function FilesView(props: FilesViewProps) {
           navCollapsed={navHidden}
           onToggleNav={() => setCollapsed(!collapsed)}
           navId={navId}
+          refreshKey={openBump}
         />
       </div>
       {navHidden ? null : <div
@@ -2961,9 +3057,11 @@ function apply(ctx: ChangestabContext): void {
     fetchDescription: (rev: string, signal: AbortSignal) =>
       connection.rpc.call(BROWSE_CHANNEL, "desc", { sessionId, rev }, signal)
         .then((v) => unwrap<{ description: string }>(v)),
-    // The live-update heartbeat (the host's stat gate; deep skips it). The
-    // open file is the diff, refreshed by the fresh listing's VCS block, so
-    // no per-file content epoch is requested.
+    // The live-update heartbeat (the host's stat gate; deep skips it). The open
+    // file and the mtime the client holds ride along: the host compares them
+    // (disk-vs-held) and echoes the file's CURRENT mtime back, which the
+    // client declares next tick — the open diff pane's content-only refresh
+    // (a worktree edit no VCS signature would catch).
     tick: (dirs: string[], openFile: string | null, openMtime: number | null, deep: boolean, showHidden: boolean, signal: AbortSignal) =>
       connection.rpc.call(BROWSE_CHANNEL, "tick", { sessionId, dirs, showHidden, deep,
         ...(openFile ? { openFile, ...(openMtime !== null ? { openMtime } : {}) } : {}) }, signal)
@@ -3021,4 +3119,4 @@ export { apply };
 // Test-only seam. The cordis loader ignores it (it reads apply/inject/name
 // only). This export exposes the pure preview helpers so
 // test/client.test.mjs can unit-test them.
-export const __test = { groupChangedFiles, typeLabel, formatBytes, loadState, saveState, parseDiff, displayRows, matchRun, modDimKind, gapAfter, glyphTone, changeGlyph, refPillList, refPillCount, whenOf, navCacheSet, navCacheGet, navCacheDrop, DiffView, unifiedCells, unifiedPairs, intraLineDiff, intraTokens, realPathOf, unwrap, isSessionGone, rpcErrorText, buildFileRef, mentionOf, diffSelRange, REF_TEXT_MAX, parseFileAddress, fileAddressBasename, diffLayoutNarrow, commitRefToChat, sessionFileAddress, RightPaneBody, PreviewPane, pathPartsOf, layoutChangeGraph, WORKTREE_KEY, GONE_RETRY_MAX, goneRetryDelay };
+export const __test = { groupChangedFiles, typeLabel, formatBytes, loadState, saveState, parseDiff, displayRows, matchRun, modDimKind, gapAfter, glyphTone, changeGlyph, refPillList, refPillCount, whenOf, navCacheSet, navCacheGet, navCacheDrop, DiffView, unifiedCells, unifiedPairs, intraLineDiff, intraTokens, realPathOf, unwrap, isSessionGone, rpcErrorText, buildFileRef, mentionOf, diffSelRange, REF_TEXT_MAX, parseFileAddress, fileAddressBasename, diffLayoutNarrow, commitRefToChat, sessionFileAddress, RightPaneBody, PreviewPane, pathPartsOf, layoutChangeGraph, WORKTREE_KEY, GONE_RETRY_MAX, goneRetryDelay, openWatch };

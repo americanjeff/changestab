@@ -85,3 +85,18 @@ if (prev !== out) {
 } else {
   console.log("inject-icon: up to date");
 }
+
+// The plugin-manager card icon: a standalone copy at the package root (the
+// official-bundle convention), declared by package.json's `icon` — the host
+// reads it as an image data URL without evaluating plugin code. The file is
+// the asset verbatim: its root color attribute is the standalone ink the
+// sprite rewrite strips, and its <title> becomes the <img>'s accessible name.
+const rootIconPath = join(root, "icon.svg");
+const rootIcon = svg0 + "\n";
+const prevRootIcon = existsSync(rootIconPath) ? readFileSync(rootIconPath, "utf8") : null;
+if (prevRootIcon !== rootIcon) {
+  writeFileSync(rootIconPath, rootIcon);
+  console.log(`inject-icon: wrote ${rootIconPath} (${Buffer.byteLength(rootIcon)} bytes)`);
+} else {
+  console.log("inject-icon: icon.svg up to date");
+}

@@ -1,7 +1,7 @@
 [![npm version](https://img.shields.io/npm/v/changestab)](https://www.npmjs.com/package/changestab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-# ![changestab 图标](assets/icons/changestab-icon.png) changestab
+# <img src="assets/icons/changestab-icon-inline.svg" height="26" alt="changestab 图标"> changestab
 
 [English](README.md) | 中文
 

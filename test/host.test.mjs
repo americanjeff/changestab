@@ -249,6 +249,12 @@ const mtimeOf = async (p) => Math.round((await stat(p)).mtimeMs);
   assert.strictEqual(r.value.openFile, "same", "disk matches the declared mtime → same: " + JSON.stringify(r.value));
   assert.strictEqual(r.value.list, "same", "quiet gate → list same (no deep read): " + JSON.stringify(r.value));
   n++; }
+{ const r = await call("tick", { sessionId: SESSION_ID, dirs: ["", "sub"], openFile: "a.txt" });
+  assert.ok(r.ok, "first-sight tick ok (no declared mtime)");
+  assert.strictEqual(r.value.openFile, "same", "first sight claims no change (no baseline to compare): " + JSON.stringify(r.value));
+  assert.strictEqual(r.value.openMtime, await mtimeOf(join(ws, "a.txt")), "the open file's CURRENT disk mtime is echoed for the client to declare back");
+  assert.strictEqual(r.value.list, "same", "first sight stays quiet");
+  n++; }
 { const before = await mtimeOf(join(ws, "a.txt"));
   await new Promise((res) => setTimeout(res, 5)); // ensure a distinct mtime (ms resolution)
   await writeFile(join(ws, "a.txt"), "hello EDITED");
@@ -304,6 +310,7 @@ const mtimeOf = async (p) => Math.round((await stat(p)).mtimeMs);
 { const r = await call("tick", { sessionId: SESSION_ID, dirs: ["", "sub"], openFile: "../escape.txt", openMtime: 1234 });
   assert.ok(r.ok, "containment-rejected openFile does not error the tick");
   assert.strictEqual(r.value.openFile, "same", "…and claims no change (no re-fetch storm over a bad path)");
+  assert.strictEqual(r.value.openMtime, null, "…and echoes no mtime (the client re-baselines next tick)");
   n++; }
 
 await rm(base, { recursive: true, force: true });

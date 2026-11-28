@@ -810,6 +810,35 @@ const fx = (name) => readFileSync(fileURLToPath(new URL("./fixtures/diffs/" + na
   assert.strictEqual(up.get(dA)?.side, "old", "unifiedPairs: the del row carries side old");
   assert.strictEqual(up.get(aA)?.other, dB, "unifiedPairs: add 'b' pairs with its identical del copy");
   assert.strictEqual(up.get(aA)?.side, "new", "unifiedPairs: the add row carries side new"); }
+// Similarity pairing (BUG-017): an insertion BESIDE a changed line — git's
+// xdiff emits `-changed +inserted +changed'`, and the old positional
+// fallback paired the del with the INSERTED line (a false whole-line
+// change) while the near-identical `changed'` read as a second insertion.
+// The real repro is changestab's own package.json at change lpmwvlqx: the
+// icon line inserted before a description line whose em dash became
+// \u2014.
+{ const mk = (k, n, t2) => ({ k, text: t2, oldNo: k === "add" ? null : n, newNo: k === "del" ? null : n, noNewline: false });
+  const oldDesc = '"description": "web GUI — its own tab",';
+  const newDesc = '"description": "web GUI \\u2014 its own tab",';
+  const rows = D.displayRows({ rows: [mk("del", 4, oldDesc), mk("add", 4, '"icon": "./icon.svg",'), mk("add", 5, newDesc)] });
+  assert.deepStrictEqual(rows.map((d) => d.type), ["add", "mod"], "pairing: the insertion stays a solo add, the changed line pairs with its twin");
+  assert.strictEqual(rows[0].nw.text, '"icon": "./icon.svg",', "pairing: the solo add is the inserted line");
+  assert.strictEqual(rows[1].old.text, oldDesc, "pairing: the mod row pairs the two near-identical copies");
+  assert.strictEqual(rows[1].nw.text, newDesc, "pairing: the mod row pairs the two near-identical copies");
+  assert.ok(D.intraLineDiff(rows[1].old.text, rows[1].nw.text) !== null, "pairing: the similarity pair qualifies for intra-line spans");
+  // A whole-line rewrite still falls through to the positional rule: below
+  // the similarity gate the old mod row must survive (no regression to
+  // del+add for rewritten lines).
+  const rewrite = D.displayRows({ rows: [mk("del", 1, "alpha beta gamma"), mk("add", 1, "x y z")] });
+  assert.deepStrictEqual(rewrite.map((d) => d.type), ["mod"], "pairing: a wholly rewritten line keeps its positional mod row");
+  // Best candidate, not the first one past the gate: the del pairs the
+  // STRONGER of two plausible adds.
+  const best = D.displayRows({ rows: [
+    mk("del", 1, "foo(a, b);"),
+    mk("add", 1, "foo(a, b, c); // trailing"),
+    mk("add", 2, "bar(a, b);")] });
+  assert.deepStrictEqual(best.map((d) => d.type), ["mod", "add"], "pairing: best candidate wins, the weaker add stays solo");
+  assert.strictEqual(best[0].nw.text, "foo(a, b, c); // trailing", "pairing: the mod row pairs the stronger match"); }
 
 // Intra-line diff (BUG-003, reworked per BUG-010 after checking the
 // established renderers — git xdiff word-diff, diff-highlight, jsdiff
@@ -1355,4 +1384,40 @@ const fx = (name) => readFileSync(fileURLToPath(new URL("./fixtures/diffs/" + na
 
 
 
-console.log("client: bundle + apply + inject-face + render + diff parser/view + right-column OK");
+// ── openWatch: the open diff pane's live-refresh baseline (the tick's
+//    disk-vs-held gate, client half — src/open-watch.ts). The server echoes
+//    the open file's CURRENT mtime every tick; the client declares it back.
+{
+  const H = mod.__test;
+  const ow = H.openWatch();
+  // First tick of a selection: no baseline to declare, and the response
+  // claims no change — the echo is adopted only.
+  let d = ow.watch("a.txt");
+  assert.deepStrictEqual(d, { path: "a.txt", mtime: null }, "first sight: declares the path with no mtime");
+  assert.strictEqual(ow.observe("a.txt", "same", 1000), false, "first sight: the echo sets the baseline, no refresh");
+  // Steady state: the held mtime is declared back; a quiet tick keeps it.
+  d = ow.watch("a.txt");
+  assert.deepStrictEqual(d, { path: "a.txt", mtime: 1000 }, "the echoed mtime is declared next tick");
+  assert.strictEqual(ow.observe("a.txt", "same", 1000), false, "unchanged echo → no refresh");
+  // The whole point: the disk mtime moved under a stable VCS signature.
+  assert.strictEqual(ow.observe("a.txt", "changed", 2000), true, "openFile changed → the pane re-fetches");
+  d = ow.watch("a.txt");
+  assert.strictEqual(d.mtime, 2000, "…and the NEW mtime is the next baseline (no repeat refresh loop)");
+  assert.strictEqual(ow.observe("a.txt", "same", 2000), false, "steady again");
+  // A missing/invalid echo clears the baseline (the server could not stat:
+  // next tick is a fresh first sight).
+  assert.strictEqual(ow.observe("a.txt", "same", null), false, "null echo accepted");
+  assert.strictEqual(ow.watch("a.txt").mtime, null, "a null echo clears the held mtime");
+  // Selection switch: the old baseline must not leak into the new file.
+  assert.strictEqual(ow.watch("sub/b.txt").mtime, null, "a selection switch drops the previous file's baseline");
+  // A stale response for the PREVIOUS file (mid-flight switch) is ignored:
+  // no refresh, and the new file's baseline is untouched.
+  assert.strictEqual(ow.observe("a.txt", "changed", 9999), false, "an echo for a no-longer-watched file is ignored");
+  assert.strictEqual(ow.watch("sub/b.txt").mtime, null, "…and it did not pollute the new file's baseline");
+  // Snapshot mode (a reviewed commit's patch): the watch is empty, nothing
+  // is declared, and a response can claim nothing.
+  assert.deepStrictEqual(ow.watch(null), { path: null, mtime: null }, "snapshot mode watches nothing");
+  assert.strictEqual(ow.observe(null, "changed", 5), false, "an empty watch never refreshes");
+}
+
+console.log("client: bundle + apply + inject-face + render + diff parser/view + right-column + openWatch OK");

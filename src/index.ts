@@ -337,14 +337,18 @@ function envelopeError(error: { code?: string; message?: string; details?: Recor
 //     state. An UNTRACKED file gets a synthetic full-added diff. The code
 //     refuses a git submodule/gitlink (it does not parse it).
 //   tick     { sessionId, dirs?, openFile?, openMtime?, showHidden?, deep? } →
-//     { openFile: "same"|"changed", list: "same" | { listings } }. The
-//     client's heartbeat: three fs.stat gates (the open file vs the
-//     client-DECLARED openMtime — disk-vs-held, no server baseline — +
-//     the VCS hot files) decide whether the deep read runs; the deep read
-//     is the full walk of `dirs` + ONE workspace-wide vcs compound read
-//     (its block rides on the root's slot — the first good listing when
-//     the root is not among `dirs`). `listings` is parallel
-//     to `dirs` (a per-dir { error, relPath } slot on failure).
+//     { openFile: "same"|"changed", openMtime: number|null, list: "same" |
+//       { listings } }. The client's heartbeat: three fs.stat gates (the open
+//     file vs the client-DECLARED openMtime — disk-vs-held, no server
+//     baseline — + the VCS hot files) decide whether the deep read runs; the
+//     deep read is the full walk of `dirs` + ONE workspace-wide vcs compound
+//     read (its block rides on the root's slot — the first good listing when
+//     the root is not among `dirs`). `listings` is parallel to `dirs` (a
+//     per-dir { error, relPath } slot on failure). `openMtime` is the open
+//     file's CURRENT disk mtime, echoed every tick: the client declares it
+//     back next cycle, so the baseline lives client-side and no edit is
+//     absorbed behind a server-held one (only the first cycle after a
+//     selection can miss an edit — the pane just fetched that content).
 //     `deep: true` skips the gate (the client's slow cycle, for tree
 //     membership the gate cannot see). See the tick-state block above for
 //     the gate's contract.
@@ -719,17 +723,22 @@ function makeBrowseHandler(ctx: Context): (endpoint: string, payload: BrowsePayl
           ?? { kind: "none", hot: null, listSig: null };
         // ── the gate: three stats, zero spawns ──
         let openChanged = false;
+        // The open file's CURRENT disk mtime, echoed back every tick (the
+        // client declares it next cycle — disk-vs-held, no server baseline).
+        let openNow: number | null = null;
         // A cold workspace must deep-read to baseline: without a signature
         // the first real change would be absorbed and never reported.
         let gate = p.deep === true || st.listSig === null;
-        if (openFile && openMtime !== null) {
+        if (openFile) {
           try {
             const s = await stat(await resolveInWorkspace(ws.root, openFile));
-            openChanged = Math.round(s.mtimeMs) !== openMtime;
+            openNow = Math.round(s.mtimeMs);
+            if (openMtime !== null) openChanged = openNow !== openMtime;
           } catch (e) {
             // ENOENT = it went away → changed (the pane re-reads into its
-            // error state). Containment/FS errors claim nothing.
-            if ((e as NodeJS.ErrnoException).code === "ENOENT") openChanged = true;
+            // error state). Containment/FS errors claim nothing (openNow
+            // stays null; the client re-baselines next tick).
+            if ((e as NodeJS.ErrnoException).code === "ENOENT" && openMtime !== null) openChanged = true;
           }
           if (openChanged) gate = true; // the worktree moved under a VCS eye — the list/marks are stale too
         }
@@ -742,7 +751,7 @@ function makeBrowseHandler(ctx: Context): (endpoint: string, payload: BrowsePayl
         }
         if (!gate) {
           tickStates.set(ws.root, st);
-          return { ok: true, value: { openFile: openChanged ? "changed" : "same", list: "same" } };
+          return { ok: true, value: { openFile: openChanged ? "changed" : "same", openMtime: openNow, list: "same" } };
         }
         // ── deep read: the full walk + ONE workspace-wide VCS compound read ──
         let vcs: VcsStatus;
@@ -773,8 +782,8 @@ function makeBrowseHandler(ctx: Context): (endpoint: string, payload: BrowsePayl
         // a gate trip that changed nothing visible (e.g. a bookmark op):
         // report nothing.
         if (prevSig === null || prevSig === sig)
-          return { ok: true, value: { openFile: openChanged ? "changed" : "same", list: "same" } };
-        return { ok: true, value: { openFile: openChanged ? "changed" : "same", list: { listings } } };
+          return { ok: true, value: { openFile: openChanged ? "changed" : "same", openMtime: openNow, list: "same" } };
+        return { ok: true, value: { openFile: openChanged ? "changed" : "same", openMtime: openNow, list: { listings } } };
       } catch (error) {
         const e = error as { name?: string; message?: string } | null;
         if (e?.name === "WorkspacePathError")

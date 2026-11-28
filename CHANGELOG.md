@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.1] - 2026-11-27
+
+- The open diff pane now refreshes within one tick when the viewed file is edited on disk, even when no VCS signature changes.
+- Diff view: a line inserted next to a changed line no longer reads as the changed line being deleted and re-added — the near-identical lines pair as a modified row with the small change highlighted.
+- The bundle page shows a real plugin icon and a Documentation link; the npm tarball now carries the README's images.
+
 ## [0.3.0] - 2026-09-29
 
 - The selected change's full message now shows in a strip above the changed files.

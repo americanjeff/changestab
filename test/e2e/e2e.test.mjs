@@ -37,11 +37,18 @@ import { chromium } from "playwright-core";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DSH_BIN = process.env.E2E_DSH || "dsh";
 
-// BRITTLE, on purpose: pinned to the dsh build this e2e was written against.
-// openSession() drives dsh's OWN UI (the workspace picker's hashed CSS-module
-// classes, the "Add workspace"/"Send message" button labels) -- that is not a
-// stable contract. When dsh is bumped this check fails on purpose: rework the
-// selectors against the new UI first, then bump DSH_VERSION.
+// FLOATING with a floor. openSession() drives dsh's OWN UI (the workspace
+// picker's hashed CSS-module classes, the "Add workspace"/"Send message"
+// button labels) — not a stable contract, so the harness cannot blindly
+// trust any host build. An exact pin made every host bump fail the suite
+// before it could even say where; the policy now:
+//   - E2E_MIN_DSH is a hard floor: the oldest host the current selectors
+//     were verified against. Below it the suite fails cheaply (before any
+//     boot or model call) — the harness genuinely does not work there.
+//   - Any other build runs, with a loud warning when it differs from
+//     LAST_VERIFIED_DSH: treat DOM-selector failures in that run as a
+//     harness re-verification job against the new build (rework the
+//     selectors, then update LAST_VERIFIED_DSH + the notes below).
 // Re-verified for 0.1.7-rc.2: .ZuhsRW_crumbEditZone (directory picker) and
 // .uV2eYG_input (composer) keep their hashes; the dialog "Open" button needs
 // exact: true (a new "Open right sidebar" toggle shares the name prefix);
@@ -54,10 +61,31 @@ const DSH_BIN = process.env.E2E_DSH || "dsh";
 // Re-verified for 0.2.0-rc.2: both hashed classes
 // (.ZuhsRW_crumbEditZone, .uV2eYG_input) and the Add workspace / Send
 // message labels still resolve in the published build; no selector changes.
-const DSH_VERSION = "0.2.0-rc.2";
+// Re-verified for 0.2.2-rc.3: zero selector changes; full suite PASS
+// (97 assertions, J1–J24) on the floating gate's first run.
+const E2E_MIN_DSH = "0.2.0-rc.1";
+const LAST_VERIFIED_DSH = "0.2.2-rc.3";
+// dsh versions are semver-ish with an optional -rc.N suffix; a missing
+// suffix (a final release) sorts ABOVE any rc of the same x.y.z.
+function dshVerTuple(v) {
+  const m = String(v).trim().match(/^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? Infinity : Number(m[4])];
+}
+function dshVerCmp(a, b) {
+  for (let i = 0; i < 4; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
 function checkDshVersion() {
   const actual = execFileSync(DSH_BIN, ["--version"], { encoding: "utf8" }).trim();
-  assert.equal(actual, DSH_VERSION, `dsh version changed (${actual} != ${DSH_VERSION}): the e2e session-opening selectors ride on dsh's own UI and need reworking -- re-verify against the new build, then bump DSH_VERSION.`);
+  const v = dshVerTuple(actual);
+  assert.ok(v, `unparseable dsh version "${actual}" — cannot judge selector compatibility (expected x.y.z[-rc.N])`);
+  const floor = dshVerTuple(E2E_MIN_DSH);
+  assert.ok(dshVerCmp(v, floor) >= 0, `dsh ${actual} is below the e2e floor ${E2E_MIN_DSH}: the session-opening selectors ride on dsh's own UI and were verified only from ${E2E_MIN_DSH} up — run the e2e against a newer host build.`);
+  if (dshVerCmp(v, dshVerTuple(LAST_VERIFIED_DSH)) !== 0)
+    console.warn(`e2e: WARNING — dsh ${actual} differs from the last selector-verified build (${LAST_VERIFIED_DSH}). Running anyway: if DOM-selector journeys fail, rework the harness selectors against this build, then update LAST_VERIFIED_DSH (and the re-verified notes).`);
 }
 const OUT_DIR = join(REPO_ROOT, "test", "e2e", "out");
 const PNG_1X1 = Buffer.from(
@@ -814,7 +842,8 @@ async function j24_pagination(u) {
 // ── main ───────────────────────────────────────────────────────────────────
 
 async function main() {
-  // Fail loud and cheap (before any boot or model call) if dsh moved on.
+  // Fail loud and cheap (before any boot or model call) if the host is too
+  // old to drive; a newer-but-unverified build warns and proceeds.
   checkDshVersion();
   const root = join(tmpdir(), `changestab-e2e-${randomBytes(4).toString("hex")}`);
   mkdirSync(root, { recursive: true });
