@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.2] - 2026-12-12
+
+- Fixed for dsh 0.3.0: the Changes view works again — its data channel mounts through the connection service's RPC registry instead of a hand-rolled route whose fence 0.3.0 removed.
+- On dsh 0.3.0-rc.1 the profile's connection row must declare the `webServer` inject for that registry to work (deepseek-harness discussions #6111/#6784); an upstream release fixing the registry removes the need.
+
 ## [0.3.1] - 2026-11-27
 
 - The open diff pane now refreshes within one tick when the viewed file is edited on disk, even when no VCS signature changes.

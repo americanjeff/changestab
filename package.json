@@ -1,6 +1,6 @@
 {
   "name": "changestab",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "icon": "./icon.svg",
   "description": "Read-only changes view for the dsh (DeepSeek Harness) web GUI \u2014 its own Changes tab in the right column, alongside the built-in file browser: a jj/git change tree, each change's changed files, and side-by-side or unified diffs, with click-to-ref and Open-in-Files handoff.",
   "author": "American Jeff <gitjeff@americanjeff.com>",
